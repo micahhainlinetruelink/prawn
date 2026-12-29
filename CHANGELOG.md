@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed embedding of OpenType font subsets with CFF outlines
+
+Subsets of CID-keyed fonts, such as Noto Sans CJK, are now embedded as composite
+fonts. Previously they were embedded as simple fonts, which most viewers can not
+display. Other CFF subsets now name the glyph of each character code because some
+viewers do not use the encoding built into the font.
+
+(Micah Hainline)
+
 ## PrawnPDF 2.5.0
 
 ### Full font embedding
