@@ -9,6 +9,7 @@
 
 require 'ttfunk'
 require 'ttfunk/subset_collection'
+require_relative 'cid_cmap'
 require_relative 'to_unicode_cmap'
 
 module Prawn
@@ -432,7 +433,12 @@ module Prawn
       def embed_subset(reference, subset)
         font = TTFunk::File.new(@subsets[subset].encode)
         unicode_mapping = @subsets[subset].to_unicode_map
-        embed_simple_font(reference, font, unicode_mapping)
+
+        if cid_keyed?(font)
+          embed_cid_keyed_subset(reference, font, unicode_mapping)
+        else
+          embed_simple_font(reference, font, unicode_mapping)
+        end
       end
 
       def embed_simple_font(reference, font, unicode_mapping)
@@ -454,18 +460,7 @@ module Prawn
         fontfile.stream << font.contents.string
         fontfile.stream.compress! if @document.compression_enabled?
 
-        descriptor = @document.ref!(
-          Type: :FontDescriptor,
-          FontName: basename.to_sym,
-          FontBBox: bbox,
-          Flags: pdf_flags,
-          StemV: stem_v,
-          ItalicAngle: italic_angle,
-          Ascent: @ascender,
-          Descent: @descender,
-          CapHeight: cap_height,
-          XHeight: x_height,
-        )
+        descriptor = font_descriptor(basename)
 
         first_char, last_char = unicode_mapping.keys.minmax
         hmtx = font.horizontal_metrics
@@ -513,7 +508,111 @@ module Prawn
           reference.data.update(Subtype: :Type1)
           descriptor.data.update(FontFile3: fontfile)
           fontfile.data.update(Subtype: :OpenType)
+
+          encoding = glyph_name_encoding(font, unicode_mapping.keys)
+          reference.data.update(Encoding: encoding) if encoding
         end
+      end
+
+      # Not all viewers use the encoding built into the font program, so spell
+      # out which glyph each code stands for.
+      def glyph_name_encoding(font, codes)
+        charset = font.cff.top_index[0].charset
+        code_map = font.cmap.tables.first.code_map
+        # ttfunk 1.8.0 and older can write a charset that doesn't cover all glyphs.
+        return if codes.any? { |code| code_map[code] > charset.items_count }
+
+        names = codes.sort.map { |code| [code, charset[code_map[code]]] }
+        return if names.any? { |_code, name| name.nil? }
+
+        differences =
+          names
+            .slice_when { |(a, _), (b, _)| b != a + 1 }
+            .flat_map { |run| [run.first[0], *run.map { |_code, name| name.to_sym }] }
+
+        { Type: :Encoding, Differences: differences }
+      end
+
+      # CID-keyed fonts have no glyph names so they can not be simple fonts.
+      # They're embedded as composite fonts that keep using the same single-byte
+      # codes, which also keeps word spacing working.
+      def embed_cid_keyed_subset(reference, font, unicode_mapping)
+        basename = font.name.postscript_name[0, 33].delete("\0")
+
+        code_map = font.cmap.tables.first.code_map
+        cids = glyph_cids(font)
+        code_to_cid = unicode_mapping.keys.sort.to_h { |code| [code, cids.fetch(code_map[code], 0)] }
+
+        # Viewers disagree on whether codes select CIDs or glyph indexes when
+        # the CFF table is wrapped in an OpenType font. A bare table is
+        # unambiguous.
+        cff = font.directory.tables['CFF ']
+        fontfile = @document.ref!(Subtype: :CIDFontType0C)
+        fontfile.stream << font.contents.string.byteslice(cff[:offset], cff[:length])
+        fontfile.stream.compress! if @document.compression_enabled?
+
+        descriptor = font_descriptor(basename)
+        descriptor.data[:FontFile3] = fontfile
+
+        encoding = @document.ref!(
+          Type: :CMap,
+          CMapName: CIDCMap::NAME,
+          CIDSystemInfo: CIDCMap::SYSTEM_INFO,
+        )
+        encoding << CIDCMap.new(code_to_cid).generate
+        encoding.stream.compress! if @document.compression_enabled?
+
+        to_unicode = @document.ref!({})
+        to_unicode << ToUnicodeCMap.new(unicode_mapping).generate
+        to_unicode.stream.compress! if @document.compression_enabled?
+
+        hmtx = font.horizontal_metrics
+        widths =
+          code_to_cid
+            .to_h { |code, cid| [cid, Integer(hmtx.widths[code_map[code]] * scale_factor)] }
+            .sort
+            .flat_map { |cid, width| [cid, [width]] }
+
+        child_font = @document.ref!(
+          Type: :Font,
+          Subtype: :CIDFontType0,
+          BaseFont: basename.to_sym,
+          CIDSystemInfo: CIDCMap::SYSTEM_INFO,
+          FontDescriptor: descriptor,
+          W: widths,
+        )
+
+        reference.data.update(
+          Subtype: :Type0,
+          BaseFont: basename.to_sym,
+          Encoding: encoding,
+          DescendantFonts: [child_font],
+          ToUnicode: to_unicode,
+        )
+      end
+
+      # CIDs indexed by glyph ID.
+      def glyph_cids(font)
+        charset = font.cff.top_index[0].charset
+        return (0...font.maximum_profile.num_glyphs).to_a unless charset.offset
+
+        # The charset doesn't list the .notdef glyph.
+        charset.entries.each_with_object([0]) { |entry, cids| cids.concat(Array(entry)) }
+      end
+
+      def font_descriptor(basename)
+        @document.ref!(
+          Type: :FontDescriptor,
+          FontName: basename.to_sym,
+          FontBBox: bbox,
+          Flags: pdf_flags,
+          StemV: stem_v,
+          ItalicAngle: italic_angle,
+          Ascent: @ascender,
+          Descent: @descender,
+          CapHeight: cap_height,
+          XHeight: x_height,
+        )
       end
 
       def embed_full_font(reference)
@@ -538,18 +637,7 @@ module Prawn
         # if their font name is more than 33 bytes long. Strange. But true.
         basename = font.name.postscript_name[0, 33].delete("\0")
 
-        descriptor = @document.ref!(
-          Type: :FontDescriptor,
-          FontName: basename.to_sym,
-          FontBBox: bbox,
-          Flags: pdf_flags,
-          StemV: stem_v,
-          ItalicAngle: italic_angle,
-          Ascent: @ascender,
-          Descent: @descender,
-          CapHeight: cap_height,
-          XHeight: x_height,
-        )
+        descriptor = font_descriptor(basename)
         descriptor.data[:FontFile2] = fontfile if true_type
         descriptor.data[:FontFile3] = fontfile if open_type
 
@@ -595,6 +683,10 @@ module Prawn
           DescendantFonts: [child_font],
           ToUnicode: to_unicode,
         )
+      end
+
+      def cid_keyed?(font)
+        font_type(font) == :open_type && font.cff.top_index[0].is_cid_font?
       end
 
       def font_type(font)

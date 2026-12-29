@@ -526,6 +526,58 @@ describe Prawn::Font do
       end
     end
 
+    it 'names the glyph of each character code in a subset' do
+      font.encode_text('AB é')
+      ref = pdf.ref!({})
+      font.__send__(:embed, ref, 0)
+
+      expect(ref.data[:Subtype]).to eq(:Type1)
+      expect(ref.data[:Encoding]).to eq(
+        Type: :Encoding,
+        Differences: [0x20, :space, 0x41, :A, :B, 0x8e, :eacute],
+      )
+    end
+
+    describe 'CID-keyed font subset' do
+      let(:font) { pdf.find_font("#{__dir__}/../data/fonts/NotoSansCJKsc-Thin-subset.otf") }
+      let(:ref) { pdf.ref!({}).tap { |ref| font.__send__(:embed, ref, 0) } }
+      let(:child_font) { ref.data[:DescendantFonts].first.data }
+
+      before { font.encode_text("A é\u00A0B") }
+
+      it 'is a composite font' do
+        expect(ref.data[:Subtype]).to eq(:Type0)
+        expect(child_font[:Subtype]).to eq(:CIDFontType0)
+      end
+
+      it 'maps single-byte codes to CIDs' do
+        expect(ref.data[:Encoding].stream.filtered_stream).to include(<<~CMAP.chomp)
+          5 begincidchar
+          <20> 1
+          <41> 34
+          <42> 35
+          <8E> 168
+          <CA> 1
+          endcidchar
+        CMAP
+      end
+
+      it 'has a width for each CID' do
+        cids = child_font[:W].each_slice(2).map(&:first)
+        widths = child_font[:W].each_slice(2).map { |_cid, (width)| width }
+
+        expect(cids).to eq([1, 34, 35, 168])
+        expect(widths).to eq([' ', 'A', 'B', 'é'].map { |char| Integer(font.compute_width_of(char, size: 1000)) })
+      end
+
+      it 'embeds a bare CFF table' do
+        font_file = child_font[:FontDescriptor].data[:FontFile3]
+
+        expect(font_file.data[:Subtype]).to eq(:CIDFontType0C)
+        expect(font_file.stream.filtered_stream.byteslice(0, 2).bytes).to eq([1, 0]) # CFF version
+      end
+    end
+
     describe 'full font embedding' do
       let(:font) { pdf.find_font("#{Prawn::DATADIR}/fonts/Bodoni-Book.otf", subset: false) }
       let(:ref) { pdf.ref!({}).tap { |ref| font.__send__(:embed, ref, nil) } }
